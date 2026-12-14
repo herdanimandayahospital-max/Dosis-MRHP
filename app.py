@@ -112,10 +112,11 @@ def sb_get_all():
         if c not in m.columns: m[c] = None
     m["_rid"] = range(len(m)); m["Tanggal"] = pd.to_datetime(m["Tanggal"], errors="coerce")
     return m
-def sb_post(mod, df):
+def sb_post(mod, df, cb=None):
     recs = [{"modality": mod, "data": _rec(r)} for r in df.to_dict("records")]
     for i in range(0, len(recs), 500):
         requests.post(f"{URL}/rest/v1/dose_entries", headers=H, data=json.dumps(recs[i:i+500]), timeout=90).raise_for_status()
+        if cb: cb(min(i + 500, len(recs)))
 def sb_replace(mod, df):
     if not ONLINE: return len(df)
     requests.delete(f"{URL}/rest/v1/dose_entries", headers=H, params={"modality": f"eq.{mod}"}, timeout=90).raise_for_status()
@@ -233,16 +234,23 @@ if menu == MENU[0]:
                     st.warning(f"Mode Ganti menghapus {n_del:,} data yang sudah ada pada modalitas: {', '.join(dc.MODS[m]['label'] for m in mods_f)}, termasuk dosis yang sudah Anda isi.")
                     ok_ganti = st.checkbox("Saya mengerti, hapus data lama dan ganti dengan isi file ini")
                 if st.button("Proses & ganti database" if ganti else "Proses & tambahkan ke database", type="primary", disabled=not ok_ganti):
-                    with st.spinner("Memproses..."):
-                        base = master[~master["Modalitas"].isin(new["Modalitas"].unique())].reset_index(drop=True) if ganti else master
-                        master2, added = dc.add_rows(base, new)
-                        dc.register_exams(cfg, added)
-                        if ONLINE:
-                            if ganti:
-                                for mod in new["Modalitas"].unique(): sb_replace(mod, added[added["Modalitas"] == mod])
-                            else:
-                                for mod, g in added.groupby("Modalitas"): sb_post(mod, g)
-                            cfg_save(cfg)
+                    ib_ = st.progress(0, text="Memproses data... (0%)")
+                    base = master[~master["Modalitas"].isin(new["Modalitas"].unique())].reset_index(drop=True) if ganti else master
+                    master2, added = dc.add_rows(base, new)
+                    dc.register_exams(cfg, added)
+                    if ONLINE:
+                        tot_ = max(len(added), 1); done_ = [0]
+                        def _icb(n_, _b=ib_, _t=tot_, _d=done_):
+                            _b.progress(int(min(1.0, (_d[0] + n_) / _t) * 100), text=f"Menyimpan ke database... {int(min(1.0, (_d[0] + n_) / _t) * 100)}%")
+                        if ganti:
+                            for mod in new["Modalitas"].unique():
+                                g_ = added[added["Modalitas"] == mod]
+                                if ONLINE: requests.delete(f"{URL}/rest/v1/dose_entries", headers=H, params={"modality": f"eq.{mod}"}, timeout=90).raise_for_status()
+                                sb_post(mod, g_, _icb); done_[0] += len(g_)
+                        else:
+                            for mod, g in added.groupby("Modalitas"): sb_post(mod, g, _icb); done_[0] += len(g)
+                        cfg_save(cfg)
+                    ib_.progress(100, text="Selesai (100%)")
                     st.session_state.master = master2
                     st.session_state["flash"] = (f"{len(added):,} data menggantikan data lama." if ganti else f"{len(added):,} data baru ditambahkan, {len(new)-len(added):,} dilewati karena sudah ada.") + " Lanjut ke menu Database Dosis Pasien untuk mengisi dosis."
                     st.rerun()
@@ -255,11 +263,13 @@ if menu == MENU[0]:
         else:
             dup = st.file_uploader("Pilih file DR (.xlsx / .csv)", type=["xlsx", "xls", "csv"], key="dr_up")
             if dup is not None and st.button("Baca & cocokkan", key="dr_go"):
-                with st.spinner("Mencocokkan..."):
-                    try:
-                        dr_ = dc.read_dr(dup); pl_, ur_, ud_ = dc.match_dr(master, dr_)
-                        st.session_state["dr"] = dict(plan=pl_, ur=ur_, ud=ud_, name=dup.name, n_img=len(dr_), n_rej=int((dr_["Status"] == "rejected").sum()))
-                    except Exception as e_: st.session_state.pop("dr", None); st.error(f"File DR tidak dapat dibaca: {e_}")
+                bar_ = st.progress(0, text="Memulai...")
+                _cb = lambda f_, t_: bar_.progress(int(min(1.0, f_) * 100), text=f"{t_} ({int(min(1.0, f_) * 100)}%)")
+                try:
+                    dr_ = dc.read_dr(dup, progress=_cb); pl_, ur_, ud_ = dc.match_dr(master, dr_, progress=_cb)
+                    st.session_state["dr"] = dict(plan=pl_, ur=ur_, ud=ud_, name=dup.name, n_img=len(dr_), n_rej=int((dr_["Status"] == "rejected").sum()))
+                    bar_.empty()
+                except Exception as e_: bar_.empty(); st.session_state.pop("dr", None); st.error(f"File DR tidak dapat dibaca: {e_}")
             R = st.session_state.get("dr")
             if R:
                 pl_ = R["plan"]
@@ -365,7 +375,7 @@ elif menu == MENU[2]:
             kat = c2.selectbox("Kategori usia", ["Dewasa", "Anak", "Bayi", "Semua kategori"], key=f"k3_{mod}")
             g1, g2, g3 = st.columns(3)
             dari = g1.date_input("Dari tanggal", value=None, key=f"d13_{mod}", format="DD/MM/YYYY"); sampai = g2.date_input("Sampai tanggal", value=None, key=f"d23_{mod}", format="DD/MM/YYYY")
-            incl = g3.checkbox("Sertakan nama pasien", value=False, help="Kolom Nama pada template BAPETEN bersifat opsional ('Jika Ada'). Default dikosongkan; Kode Pasien (RN) tetap diisi.")
+            incl = g3.checkbox("Sertakan nama pasien", value=True, help="Nama pasien diisi dari RIS sesuai Kode Pasien (RN) tiap baris. Hilangkan centang bila nama ingin dikosongkan (kolom Nama pada template BAPETEN bersifat opsional).")
             bb = g3.checkbox("Sertakan data tanpa berat badan", value=False, help="Berat badan wajib di template BAPETEN. Di RIS banyak yang bernilai 0 (kosong).")
             sel = in_period(dv, dari, sampai)
             cats = ["Dewasa", "Anak", "Bayi"] if kat == "Semua kategori" else [kat]
@@ -385,6 +395,14 @@ elif menu == MENU[2]:
                 if not combos:
                     st.caption("Belum ada data yang memenuhi syarat. Isi dosis di menu Database Dosis Pasien terlebih dahulu.")
                 else:
+                    allc = pd.concat([c_["df"].assign(_exam=c_["exam"], _kat=c_["kategori"]) for c_ in combos], ignore_index=True)
+                    nm_ok = allc["Nama"].astype(str).str.strip().replace({"nan": "", "None": ""}).ne("") if "Nama" in allc.columns else pd.Series(False, index=allc.index)
+                    if incl:
+                        if int(nm_ok.sum()) == len(allc): st.success(f"Nama pasien terisi dan cocok dengan Kode Pasien (RN) pada semua {len(allc):,} baris.")
+                        else: st.warning(f"Nama pasien kosong pada {int((~nm_ok).sum()):,} dari {len(allc):,} baris (nama tidak ada di RIS). Baris tersebut tetap diunduh tanpa nama.")
+                        with st.expander("Cek nama ↔ Kode Pasien (pratinjau 50 baris pertama)"):
+                            st.dataframe(allc[["Kode Pasien", "Nama", "Gender", "Umur", "_exam", "_kat"]].rename(columns={"_exam": "Jenis pemeriksaan", "_kat": "Kategori"}).head(50), hide_index=True, use_container_width=True)
+                    else: st.caption("Nama pasien dikosongkan pada file (centang 'Sertakan nama pasien' untuk mengisinya).")
                     tbl = pd.DataFrame([{"Jenis pemeriksaan": c["exam"], "Kategori usia": c["kategori"], "Jumlah data": c["n"],
                                          "Keterangan": "OK" if c["n"] >= 10 else "Kurang dari 10 data (minimal BAPETEN)"} for c in combos])
                     st.dataframe(tbl, use_container_width=True, hide_index=True)
