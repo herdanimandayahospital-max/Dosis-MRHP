@@ -1,5 +1,6 @@
 """Logika murni Dose Monitoring (tanpa Streamlit) - dapat diuji terpisah."""
-import io, numpy as np, pandas as pd
+import io, re, numpy as np, pandas as pd
+from datetime import datetime, time as dt_time
 
 ID_COLS = ["Kode Pasien","Nama","Gender","Umur","Berat Badan","Tanggal","Jenis Periksa","Deskripsi RIS","Visit No"]
 _D = {"GR": ["Posisi","Proyeksi","FDD","kV","mA","s","mAs"], "CT": ["No of Phase","CTDIvol","DLP"],
@@ -598,3 +599,143 @@ def staff_set_period(sdose, sid, tahun, pidx, value, nbd=10.0):
     s[PK[pidx]] = s[PK[pidx]].astype(object)
     s.loc[m, PK[pidx]] = ("%g" % float(value)) if value is not None else None
     return s
+
+
+# ====================================================================== DR: kV & mAs otomatis dari ekspor konsol DR
+def _dr_num(v):
+    try:
+        x = float(str(v).replace(",", "."))
+        return None if np.isnan(x) else x
+    except Exception:
+        return None
+
+def _to_dt(v):
+    if v is None or (isinstance(v, float) and np.isnan(v)): return pd.NaT
+    try: return pd.to_datetime(v, errors="coerce")
+    except Exception: return pd.NaT
+
+def _to_time(v):
+    """Jam dari datetime.time / datetime / 'HH:MM:SS' -> timedelta (NaT bila gagal)."""
+    if v is None or (isinstance(v, float) and np.isnan(v)): return pd.NaT
+    if isinstance(v, (dt_time,)): return pd.Timedelta(hours=v.hour, minutes=v.minute, seconds=v.second)
+    if isinstance(v, (pd.Timestamp, datetime)): return pd.Timedelta(hours=v.hour, minutes=v.minute, seconds=v.second)
+    if isinstance(v, (int, float)) and 0 <= float(v) < 1: return pd.Timedelta(seconds=round(float(v) * 86400))
+    try: return pd.to_timedelta(str(v).strip())
+    except Exception: return pd.NaT
+
+def read_dr(file):
+    """Baca ekspor konsol DR (satu baris per gambar). Judul dicari otomatis (memuat 'Study description' dan 'kVp').
+    Kolom dikenali dari awalan judul; Status dicari di seluruh baris karena sebagian baris bergeser kolom."""
+    name = getattr(file, "name", "").lower()
+    raw = pd.read_csv(file, header=None, dtype=object) if name.endswith(".csv") else pd.read_excel(file, header=None, dtype=object)
+    hi = None
+    for i in range(min(40, len(raw))):
+        vals = [str(v).strip().lower() for v in raw.iloc[i].tolist()]
+        if any(v.startswith("study description") for v in vals) and any(v.startswith("kvp") for v in vals): hi = i; break
+    if hi is None: raise ValueError("Baris judul tidak ditemukan. Pastikan file memuat kolom 'Study description' dan 'kVp'.")
+    hd = [str(v).strip().lower() for v in raw.iloc[hi].tolist()]
+    def col(pred):
+        for j, h in enumerate(hd):
+            if pred(h): return j
+        return None
+    cm = dict(lahir=col(lambda h: h.startswith("patient birth")), tgl=col(lambda h: h.startswith("image date")), jam=col(lambda h: h.startswith("image time")),
+              desc=col(lambda h: h.startswith("study description")), prot=col(lambda h: h.startswith("protocol")), kv=col(lambda h: h.startswith("kvp")),
+              mas=col(lambda h: h.startswith("exposure") and not re.match(r"exposure\s*t", h)), ms=col(lambda h: re.match(r"exposure\s*t", h) is not None))
+    miss = [k for k in ("tgl", "jam", "desc", "kv", "mas") if cm[k] is None]
+    if miss: raise ValueError("Kolom tidak ditemukan: " + ", ".join(miss))
+    ms_hdr = hd[cm["ms"]] if cm["ms"] is not None else ""
+    ms_div = 1.0 if re.search(r"\[\s*s\s*\]", ms_hdr) else 1000.0   # '[s]' = detik; selain itu dianggap milidetik
+    rows = []
+    for _, r in raw.iloc[hi + 1:].iterrows():
+        cells = r.tolist(); g = lambda k: (cells[cm[k]] if cm[k] is not None and cm[k] < len(cells) else None)
+        desc = g("desc")
+        if desc is None or str(desc).strip() in ("", "nan"): continue
+        d0 = _to_dt(g("tgl")); t0 = _to_time(g("jam"))
+        if pd.isna(d0) or pd.isna(t0): continue
+        low = " ".join(str(c).lower() for c in cells if c is not None)
+        st_ = "rejected" if "rejected" in low else "confirmed" if "confirmed" in low else "unknown"
+        msv = _dr_num(g("ms"))
+        rows.append(dict(Lahir=_to_dt(g("lahir")), Waktu=d0.normalize() + t0, Deskripsi=str(desc).strip(), Protokol=(None if g("prot") is None else str(g("prot")).strip()),
+                         kV=_dr_num(g("kv")), mAs=_dr_num(g("mas")), s=(None if msv is None else msv / ms_div), Status=st_))
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["Jenis Periksa"] = [classify("GENERAL X-RAY", d)[1] for d in df["Deskripsi"]]
+        bad = df["Lahir"].notna() & (df["Lahir"] > df["Waktu"])          # tahun 2 digit ('31' = 1931) terbaca 2031
+        df.loc[bad, "Lahir"] = df.loc[bad, "Lahir"] - pd.DateOffset(years=100)
+        df.loc[df["Lahir"].notna() & (df["Lahir"].dt.year < 1880), "Lahir"] = pd.NaT   # tahun mustahil (mis. 1199) -> abaikan cek umur
+    return df
+
+def _age(lahir, waktu):
+    if pd.isna(lahir): return None
+    return waktu.year - lahir.year - ((waktu.month, waktu.day) < (lahir.month, lahir.day))
+
+def match_dr(master, dr, rule="maxmas", before=20, after=240):
+    """Cocokkan gambar DR ke baris RIS Radiografi Umum. Kunci: tanggal sama, jenis pemeriksaan sama, umur cocok (dari tgl lahir),
+    jam gambar sejati setelah check-in (-before .. +after menit). Hasil: (rencana, RIS tak cocok, studi DR tak cocok)."""
+    g = master[master["Modalitas"] == "GR"].copy()
+    g["_t"] = pd.to_datetime(g["Tanggal"], errors="coerce")
+    d = dr[dr["Status"] != "rejected"].copy()
+    d = d[d["kV"].notna() & d["mAs"].notna()].sort_values("Waktu")
+    studies = []   # kelompokkan gambar: lahir + tanggal + jenis periksa, jeda antar gambar <= 30 menit
+    for (lh, day, jp), grp in d.assign(_day=d["Waktu"].dt.normalize(), _lh=d["Lahir"].map(lambda v: "NA" if pd.isna(v) else str(v))).groupby(["_lh", "_day", "Jenis Periksa"], dropna=False):
+        cur = []
+        for _, im in grp.sort_values("Waktu").iterrows():
+            if cur and (im["Waktu"] - cur[-1]["Waktu"]) > pd.Timedelta(minutes=30): studies.append(cur); cur = []
+            cur.append(im)
+        if cur: studies.append(cur)
+    cands = []
+    for si, s in enumerate(studies):
+        t0 = s[0]["Waktu"]; jp = s[0]["Jenis Periksa"]; ag = _age(s[0]["Lahir"], t0)
+        pool = g[(g["_t"].dt.normalize() == t0.normalize()) & (g["Jenis Periksa"] == jp)]
+        for ri, r in pool.iterrows():
+            delta = (t0 - r["_t"]).total_seconds() / 60
+            if delta < -before or delta > after: continue
+            um = pd.to_numeric(r["Umur"], errors="coerce")
+            if ag is not None and not pd.isna(um):
+                diff = abs(int(um) - ag)
+                if diff > 1: continue
+                pen = 0 if diff == 0 else 60
+            else: pen = 30   # umur tidak bisa dicek
+            cands.append((abs(delta) + pen, si, ri, delta))
+    cands.sort(key=lambda x: x[0]); used_s, used_r, out = set(), set(), []
+    n_by_s, n_by_r = {}, {}
+    for _, si, ri, _d in cands: n_by_s[si] = n_by_s.get(si, 0) + 1; n_by_r[ri] = n_by_r.get(ri, 0) + 1
+    for sc_, si, ri, delta in cands:
+        if si in used_s or ri in used_r: continue
+        used_s.add(si); used_r.add(ri); s = studies[si]; r = g.loc[ri]
+        if rule == "first": pick = s[0]; kv, mas, sec = pick["kV"], pick["mAs"], pick["s"]
+        elif rule == "mean": kv = float(np.mean([x["kV"] for x in s])); mas = float(np.mean([x["mAs"] for x in s])); sec = None; pick = s[0]
+        else: pick = max(s, key=lambda x: x["mAs"]); kv, mas, sec = pick["kV"], pick["mAs"], pick["s"]
+        ma = (mas / sec) if (sec and sec > 0) else None
+        out.append({"Pakai": True, "_rid": int(r["_rid"]), "Kode Pasien": r["Kode Pasien"], "Nama": r["Nama"], "Jenis Periksa": r["Jenis Periksa"], "Umur": r["Umur"],
+                    "Check-in": r["_t"], "Waktu gambar": s[0]["Waktu"], "Selisih (menit)": round(delta), "Jumlah gambar": len(s), "Proyeksi": pick["Protokol"],
+                    "kV": kv, "mAs": mas, "s": sec, "mA": ma, "Keyakinan": "Pasti" if (n_by_s[si] == 1 and n_by_r[ri] == 1) else "Cek"})
+    plan = pd.DataFrame(out)
+    if len(dr) and len(g):
+        lo, hi = dr["Waktu"].min().normalize(), dr["Waktu"].max().normalize() + pd.Timedelta(days=1)
+        inr = g[(g["_t"] >= lo) & (g["_t"] < hi)]
+    else: inr = g.iloc[0:0]
+    un_ris = inr[~inr.index.isin(used_r)][["Kode Pasien", "Nama", "Umur", "Jenis Periksa", "Deskripsi RIS", "_t"]].rename(columns={"_t": "Check-in"})
+    un_dr = pd.DataFrame([{"Waktu gambar": s[0]["Waktu"], "Jenis Periksa": s[0]["Jenis Periksa"], "Umur (dari tgl lahir)": _age(s[0]["Lahir"], s[0]["Waktu"]), "Jumlah gambar": len(s),
+                           "Deskripsi": s[0]["Deskripsi"]} for si, s in enumerate(studies) if si not in used_s])
+    return plan, un_ris.reset_index(drop=True), un_dr
+
+def apply_dr(master, plan, overwrite=False):
+    """Isi kV, mAs, s, mA, Proyeksi ke baris master sesuai rencana (hanya yang dicentang). Default tidak menimpa nilai yang sudah ada."""
+    m = master.copy(); m["_rid"] = pd.to_numeric(m["_rid"], errors="coerce")
+    for c in ("kV", "mAs", "s", "mA", "Proyeksi"):
+        if c not in m.columns: m[c] = None
+        m[c] = m[c].astype(object)
+    n = 0
+    for _, p in plan[plan["Pakai"]].iterrows():
+        idx = m.index[m["_rid"] == p["_rid"]]
+        if not len(idx): continue
+        i = idx[0]; changed = False
+        for c in ("kV", "mAs", "s", "mA", "Proyeksi"):
+            v = p[c]
+            if v is None or (isinstance(v, float) and np.isnan(v)): continue
+            cur = m.at[i, c]
+            if overwrite or cur is None or (isinstance(cur, float) and np.isnan(cur)) or str(cur).strip() in ("", "nan", "None"):
+                m.at[i, c] = float(v) if c != "Proyeksi" else str(v); changed = True
+        n += 1 if changed else 0
+    return m, n
