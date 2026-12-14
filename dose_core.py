@@ -638,7 +638,7 @@ def _to_time(v):
     try: return pd.to_timedelta(str(v).strip())
     except Exception: return pd.NaT
 
-def read_dr(file):
+def read_dr(file, progress=None):
     """Baca ekspor konsol DR (satu baris per gambar). Judul dicari otomatis (memuat 'Study description' dan 'kVp').
     Kolom dikenali dari awalan judul; Status dicari di seluruh baris karena sebagian baris bergeser kolom."""
     raw = read_table(file)
@@ -659,8 +659,10 @@ def read_dr(file):
     if miss: raise ValueError("Kolom tidak ditemukan: " + ", ".join(miss))
     ms_hdr = hd[cm["ms"]] if cm["ms"] is not None else ""
     ms_div = 1.0 if re.search(r"\[\s*s\s*\]", ms_hdr) else 1000.0   # '[s]' = detik; selain itu dianggap milidetik
-    rows = []
-    for _, r in raw.iloc[hi + 1:].iterrows():
+    rows = []; body = raw.iloc[hi + 1:]; nb = max(len(body), 1)
+    if progress: progress(0.02, "Membaca file DR...")
+    for ii, (_, r) in enumerate(body.iterrows()):
+        if progress and ii % 400 == 0: progress(0.02 + 0.38 * ii / nb, f"Membaca gambar DR... {ii:,} dari {nb:,} baris")
         cells = r.tolist(); g = lambda k: (cells[cm[k]] if cm[k] is not None and cm[k] < len(cells) else None)
         desc = g("desc")
         if desc is None or str(desc).strip() in ("", "nan"): continue
@@ -683,13 +685,14 @@ def _age(lahir, waktu):
     if pd.isna(lahir): return None
     return waktu.year - lahir.year - ((waktu.month, waktu.day) < (lahir.month, lahir.day))
 
-def match_dr(master, dr, rule="maxmas", before=20, after=240):
+def match_dr(master, dr, rule="maxmas", before=20, after=240, progress=None):
     """Cocokkan gambar DR ke baris RIS Radiografi Umum. Kunci: tanggal sama, jenis pemeriksaan sama, umur cocok (dari tgl lahir),
     jam gambar sejati setelah check-in (-before .. +after menit). Hasil: (rencana, RIS tak cocok, studi DR tak cocok)."""
     g = master[master["Modalitas"] == "GR"].copy()
     g["_t"] = pd.to_datetime(g["Tanggal"], errors="coerce")
     d = dr[dr["Status"] != "rejected"].copy()
     d = d[d["kV"].notna() & d["mAs"].notna()].sort_values("Waktu")
+    if progress: progress(0.42, "Mengelompokkan gambar per pasien...")
     studies = []   # kelompokkan gambar: lahir + tanggal + jenis periksa, jeda antar gambar <= 30 menit
     for (lh, day, jp), grp in d.assign(_day=d["Waktu"].dt.normalize(), _lh=d["Lahir"].map(lambda v: "NA" if pd.isna(v) else str(v))).groupby(["_lh", "_day", "Jenis Periksa"], dropna=False):
         cur = []
@@ -697,8 +700,9 @@ def match_dr(master, dr, rule="maxmas", before=20, after=240):
             if cur and (im["Waktu"] - cur[-1]["Waktu"]) > pd.Timedelta(minutes=30): studies.append(cur); cur = []
             cur.append(im)
         if cur: studies.append(cur)
-    cands = []
+    cands = []; ns_ = max(len(studies), 1)
     for si, s in enumerate(studies):
+        if progress and si % 25 == 0: progress(0.5 + 0.4 * si / ns_, f"Mencocokkan ke data RIS... {si:,} dari {ns_:,} pemeriksaan")
         t0 = s[0]["Waktu"]; jp = s[0]["Jenis Periksa"]; ag = _age(s[0]["Lahir"], t0)
         pool = g[(g["_t"].dt.normalize() == t0.normalize()) & (g["Jenis Periksa"] == jp)]
         for ri, r in pool.iterrows():
@@ -711,6 +715,7 @@ def match_dr(master, dr, rule="maxmas", before=20, after=240):
                 pen = 0 if diff == 0 else 60
             else: pen = 30   # umur tidak bisa dicek
             cands.append((abs(delta) + pen, si, ri, delta))
+    if progress: progress(0.92, "Menentukan pasangan terbaik...")
     cands.sort(key=lambda x: x[0]); used_s, used_r, out = set(), set(), []
     n_by_s, n_by_r = {}, {}
     for _, si, ri, _d in cands: n_by_s[si] = n_by_s.get(si, 0) + 1; n_by_r[ri] = n_by_r.get(ri, 0) + 1
@@ -732,6 +737,7 @@ def match_dr(master, dr, rule="maxmas", before=20, after=240):
     un_ris = inr[~inr.index.isin(used_r)][["Kode Pasien", "Nama", "Umur", "Jenis Periksa", "Deskripsi RIS", "_t"]].rename(columns={"_t": "Check-in"})
     un_dr = pd.DataFrame([{"Waktu gambar": s[0]["Waktu"], "Jenis Periksa": s[0]["Jenis Periksa"], "Umur (dari tgl lahir)": _age(s[0]["Lahir"], s[0]["Waktu"]), "Jumlah gambar": len(s),
                            "Deskripsi": s[0]["Deskripsi"]} for si, s in enumerate(studies) if si not in used_s])
+    if progress: progress(1.0, "Selesai")
     return plan, un_ris.reset_index(drop=True), un_dr
 
 def apply_dr(master, plan, overwrite=False):
