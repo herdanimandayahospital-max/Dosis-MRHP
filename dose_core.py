@@ -137,13 +137,28 @@ RIS_MAP = {"RN":"Kode Pasien","PATIENT NAME":"Nama","GENDER":"Gender","AGE":"Umu
            "DESCRIPTION":"Deskripsi RIS","VISIT NO.":"Visit No","MODALITY":"MOD_RIS"}
 IGNORED = ["ULTRASOUND","MRI","PET","SPECT","THERAPY","NON-RADIOLOGY","OT"]
 
+def read_table(file):
+    """Baca .xlsx/.xls/.csv mentah tanpa judul. CSV: baris judul/keterangan di atas tabel boleh punya jumlah kolom berbeda;
+    pemisah (koma, titik koma, tab) dan encoding dikenali otomatis."""
+    import csv
+    name = getattr(file, "name", "").lower()
+    if not name.endswith(".csv"): return pd.read_excel(file, header=None, dtype=object)
+    data = file.read() if hasattr(file, "read") else open(file, "rb").read()
+    if hasattr(file, "seek"): file.seek(0)
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try: text = data.decode(enc); break
+        except Exception: continue
+    lines = text.splitlines()
+    cnt = {d: max((ln.count(d) for ln in lines[:60]), default=0) for d in (",", ";", "\t")}
+    delim = max(cnt, key=cnt.get)
+    rows = [r for r in csv.reader(lines, delimiter=delim)]
+    w = max((len(r) for r in rows), default=0)
+    rows = [[(c.strip() if c.strip() != "" else None) for c in r] + [None] * (w - len(r)) for r in rows]
+    return pd.DataFrame(rows, dtype=object)
+
 def read_ris(file):
     """Baca ekspor RIS: cari baris judul (yang memuat 'MODALITY' & 'DESCRIPTION') otomatis."""
-    name = getattr(file, "name", "").lower()
-    if name.endswith(".csv"):
-        raw = pd.read_csv(file, header=None, dtype=object)
-    else:
-        raw = pd.read_excel(file, header=None, dtype=object)
+    raw = read_table(file)
     for i in range(min(40, len(raw))):
         vals = [str(v).strip().upper() for v in raw.iloc[i].tolist()]
         if "MODALITY" in vals and "DESCRIPTION" in vals:
@@ -626,8 +641,7 @@ def _to_time(v):
 def read_dr(file):
     """Baca ekspor konsol DR (satu baris per gambar). Judul dicari otomatis (memuat 'Study description' dan 'kVp').
     Kolom dikenali dari awalan judul; Status dicari di seluruh baris karena sebagian baris bergeser kolom."""
-    name = getattr(file, "name", "").lower()
-    raw = pd.read_csv(file, header=None, dtype=object) if name.endswith(".csv") else pd.read_excel(file, header=None, dtype=object)
+    raw = read_table(file)
     hi = None
     for i in range(min(40, len(raw))):
         vals = [str(v).strip().lower() for v in raw.iloc[i].tolist()]
