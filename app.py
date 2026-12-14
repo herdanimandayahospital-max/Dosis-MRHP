@@ -267,7 +267,7 @@ if menu == MENU[0]:
                 _cb = lambda f_, t_: bar_.progress(int(min(1.0, f_) * 100), text=f"{t_} ({int(min(1.0, f_) * 100)}%)")
                 try:
                     dr_ = dc.read_dr(dup, progress=_cb); pl_, ur_, ud_ = dc.match_dr(master, dr_, progress=_cb)
-                    st.session_state["dr"] = dict(plan=pl_, ur=ur_, ud=ud_, name=dup.name, n_img=len(dr_), n_rej=int((dr_["Status"] == "rejected").sum()))
+                    st.session_state["dr"] = dict(plan=pl_, ur=ur_, ud=ud_, name=dup.name, n_img=len(dr_), n_rej=int((dr_["Status"] == "rejected").sum()), n_unk=int((dr_["Status"] == "unknown").sum()))
                     bar_.empty()
                 except Exception as e_: bar_.empty(); st.session_state.pop("dr", None); st.error(f"File DR tidak dapat dibaca: {e_}")
             R = st.session_state.get("dr")
@@ -275,6 +275,8 @@ if menu == MENU[0]:
                 pl_ = R["plan"]
                 q = st.columns(4); q[0].metric("Gambar terbaca", f"{R['n_img']:,}"); q[1].metric("Ditolak (diabaikan)", f"{R['n_rej']:,}")
                 q[2].metric("Pasien cocok", f"{len(pl_):,}"); q[3].metric("Pasien RIS tanpa gambar", f"{len(R['ur']):,}")
+                st.caption(f"Status gambar: confirmed {R['n_img'] - R['n_rej'] - R.get('n_unk', 0):,} · rejected {R['n_rej']:,} (diabaikan) · tidak ada kata confirmed/rejected {R.get('n_unk', 0):,} (dianggap valid)."
+                           f" Pasien RIS Radiografi Umum pada tanggal file DR: {len(pl_) + len(R['ur']):,} = cocok {len(pl_):,} + tanpa gambar {len(R['ur']):,}.")
                 if pl_.empty:
                     st.warning("Tidak ada yang cocok. Pastikan rentang tanggal file DR sama dengan data RIS yang sudah diimport.")
                 else:
@@ -288,12 +290,19 @@ if menu == MENU[0]:
                         try:
                             m2_, n_ = dc.apply_dr(master, edp_, overwrite=ow_)
                             sb_replace("GR", m2_[m2_["Modalitas"] == "GR"])
+                            cfg["dr_last"] = dict(at=dt.datetime.now().strftime("%d/%m/%Y %H:%M"), file=R["name"], gambar=int(R["n_img"]), rejected=int(R["n_rej"]), cocok=int(len(R["plan"])),
+                                                  diisi=int(n_), ris_tanpa_gambar=int(len(R["ur"])), gambar_tak_cocok=int(len(R["ud"])))
+                            try: cfg_save(cfg)
+                            except Exception: pass
                             st.session_state.master = m2_; st.session_state.pop("dr", None)
                             st.session_state["ver_GR"] = st.session_state.get("ver_GR", 0) + 1
                             st.session_state["flash"] = f"kV & mAs terisi pada {n_:,} pasien. Lihat di menu Database Dosis Pasien."; st.rerun()
                         except Exception as e_: st.error(f"Gagal menyimpan: {e_}")
                 if len(R["ur"]):
-                    with st.expander(f"Pasien RIS tanpa gambar DR ({len(R['ur'])}) - isi manual"): st.dataframe(R["ur"], hide_index=True, use_container_width=True)
+                    with st.expander(f"Pasien RIS tanpa gambar DR ({len(R['ur'])}) - isi manual"):
+                        st.dataframe(R["ur"].assign(**{"Kemungkinan sebab": R["ur"].get("Kemungkinan sebab")}) if "Kemungkinan sebab" in R["ur"].columns else R["ur"], hide_index=True, use_container_width=True)
+                        if "Kemungkinan sebab" in R["ur"].columns: st.caption("Ringkasan sebab"); st.dataframe(R["ur"]["Kemungkinan sebab"].value_counts().rename_axis("Sebab").reset_index(name="Jumlah"), hide_index=True, use_container_width=True)
+                        st.download_button("⬇️ Unduh daftar (CSV)", R["ur"].to_csv(index=False).encode("utf-8-sig"), file_name="Pasien_RIS_tanpa_gambar_DR.csv", mime="text/csv", key="dr_ur_dl")
                 if len(R["ud"]):
                     with st.expander(f"Gambar DR yang tidak cocok ke pasien RIS ({len(R['ud'])})"): st.dataframe(R["ud"], hide_index=True, use_container_width=True)
     with st.container(border=True):
@@ -447,6 +456,28 @@ elif menu == MENU[3]:
             exams = f4.multiselect("Jenis pemeriksaan", sorted(dv[ex].dropna().unique()), key=f"x4_{mod}", placeholder="Semua jenis pemeriksaan")
             if kat != "Dewasa": st.caption("DRL nasional hanya berlaku untuk dewasa, sehingga perbandingan hanya tampil pada kategori Dewasa.")
             rk = dc.rekap(mod, dv, cfg, kat, dari, sampai, exams or None)
+        if mod == "GR":
+            with st.container(border=True):
+                step("🩻", "Kelengkapan kV & mAs (Radiografi Umum)", "Pasien dari RIS yang sudah / belum punya kV dan mAs (dari file DR atau isian manual). Diambil dari database, jadi tetap tampil kapan saja.")
+                gr_ = in_period(master[master["Modalitas"] == "GR"].copy(), dari, sampai)
+                if exams: gr_ = gr_[gr_[ex].isin(exams)]
+                if len(gr_) == 0: st.caption("Tidak ada data Radiografi Umum pada filter ini.")
+                else:
+                    kv_ = pd.to_numeric(gr_["kV"], errors="coerce"); ma_ = pd.to_numeric(gr_["mAs"], errors="coerce").fillna(pd.to_numeric(gr_["mA"], errors="coerce") * pd.to_numeric(gr_["s"], errors="coerce"))
+                    gr_["_ok"] = kv_.notna() & ma_.notna()
+                    n_all, n_ok = len(gr_), int(gr_["_ok"].sum())
+                    c_ = st.columns(4); c_[0].metric("Pasien RIS", f"{n_all:,}"); c_[1].metric("kV & mAs terisi", f"{n_ok:,}"); c_[2].metric("Belum terisi", f"{n_all - n_ok:,}"); c_[3].metric("Kelengkapan", f"{n_ok / n_all * 100:.1f}%")
+                    st.progress(n_ok / n_all, text=f"{n_ok / n_all * 100:.1f}% terisi")
+                    per_ = gr_.groupby(ex)["_ok"].agg(Total="size", Terisi="sum").reset_index(); per_["Belum"] = per_["Total"] - per_["Terisi"]; per_["Kelengkapan (%)"] = (per_["Terisi"] / per_["Total"] * 100).round(1)
+                    st.dataframe(per_.sort_values("Belum", ascending=False).rename(columns={ex: "Jenis pemeriksaan"}), hide_index=True, use_container_width=True)
+                    miss_ = gr_[~gr_["_ok"]][["Kode Pasien", "Nama", "Tanggal", ex, "Umur", "Deskripsi RIS"]].sort_values("Tanggal")
+                    with st.expander(f"Pasien RIS yang belum punya kV & mAs ({len(miss_):,}) - perlu isi manual"):
+                        st.dataframe(miss_.head(500), hide_index=True, use_container_width=True)
+                        if len(miss_) > 500: st.caption("Menampilkan 500 baris pertama. Unduh CSV untuk daftar lengkap.")
+                        st.download_button("⬇️ Unduh daftar lengkap (CSV)", miss_.to_csv(index=False).encode("utf-8-sig"), file_name="Pasien_RIS_belum_ada_kV_mAs.csv", mime="text/csv", key="miss_dl")
+                L = cfg.get("dr_last")
+                if L: st.caption(f"Import DR terakhir ({L.get('at')}, file {L.get('file')}): {L.get('gambar', 0):,} gambar, {L.get('rejected', 0):,} rejected, {L.get('cocok', 0):,} pasien cocok, "
+                                 f"{L.get('ris_tanpa_gambar', 0):,} pasien RIS tanpa gambar, {L.get('gambar_tak_cocok', 0):,} kelompok gambar DR yang tidak cocok ke RIS (bukan rejected).")
         if rk.empty:
             st.info("Belum ada data valid untuk filter ini. Isi dosis di menu Database Dosis Pasien terlebih dahulu.")
         else:
