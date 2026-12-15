@@ -139,16 +139,29 @@ RIS_MAP = {"RN":"Kode Pasien","PATIENT NAME":"Nama","GENDER":"Gender","AGE":"Umu
 IGNORED = ["ULTRASOUND","MRI","PET","SPECT","THERAPY","NON-RADIOLOGY","OT"]
 
 def read_table(file):
-    """Baca .xlsx/.xls/.csv mentah tanpa judul. CSV: baris judul/keterangan di atas tabel boleh punya jumlah kolom berbeda;
+    """Baca .xlsx / .xls / .csv mentah tanpa judul. Jenis file dikenali dari ISI (bukan hanya ekstensi): xlsx, xls biner lama,
+    xls palsu berisi HTML (umum pada ekspor aplikasi), dan CSV/teks. CSV: baris judul di atas tabel boleh punya jumlah kolom berbeda;
     pemisah (koma, titik koma, tab) dan encoding dikenali otomatis."""
     import csv
-    name = getattr(file, "name", "").lower()
-    if not name.endswith(".csv"): return pd.read_excel(file, header=None, dtype=object)
     data = file.read() if hasattr(file, "read") else open(file, "rb").read()
     if hasattr(file, "seek"): file.seek(0)
+    head = data[:8]
+    if head[:2] == b"PK":                                       # .xlsx
+        return pd.read_excel(io.BytesIO(data), header=None, dtype=object, engine="openpyxl")
+    if head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":            # .xls biner (Excel 97-2003)
+        try: return pd.read_excel(io.BytesIO(data), header=None, dtype=object, engine="xlrd")
+        except ImportError: raise ValueError("Membaca .xls butuh paket 'xlrd'. Tambahkan 'xlrd' ke requirements.txt lalu Reboot app, atau simpan file sebagai .xlsx / .csv.")
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try: text = data.decode(enc); break
         except Exception: continue
+    if text.lstrip()[:1] == "<":                                # .xls palsu (HTML / XML spreadsheet)
+        try:
+            from io import StringIO
+            tabs = pd.read_html(StringIO(text), header=None)
+        except Exception as e:
+            raise ValueError(f"File .xls berisi HTML tetapi tabel tidak terbaca ({type(e).__name__}). Simpan ulang dari Excel sebagai .xlsx atau .csv.")
+        if not tabs: raise ValueError("Tabel tidak ditemukan di dalam file.")
+        return max(tabs, key=len).astype(object)
     lines = text.splitlines()
     cnt = {d: max((ln.count(d) for ln in lines[:60]), default=0) for d in (",", ";", "\t")}
     delim = max(cnt, key=cnt.get)
