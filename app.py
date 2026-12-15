@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _f(name): return os.path.join(HERE, name)
 LOGO, LOGO_W = _f("Mandaya Logo.png"), _f("Mandaya Logo White.png")
 RS = "Mandaya Royal Hospital Puri"
-st.set_page_config(page_title="Monitoring Dosis Pasien & Pekerja Radiasi - MRHP", page_icon=LOGO if os.path.exists(LOGO) else None, layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="RADDOSE Monitoring - MRHP", page_icon=LOGO if os.path.exists(LOGO) else None, layout="wide", initial_sidebar_state="expanded")
 
 def _b64(p):
     try: return base64.b64encode(open(p, "rb").read()).decode()
@@ -135,8 +135,8 @@ def cfg_save(cfg):
 # ---------- header
 logo = _b64(LOGO_W)
 badge = '<span class="badge b-ok">● Database terhubung</span>' if ONLINE else '<span class="badge b-warn">● Mode lokal (belum tersimpan permanen)</span>'
-st.markdown(f'<div class="hero">{f"<img src=data:image/png;base64,{logo}>" if logo else ""}<div><div class="t">Monitoring Dosis Pasien dan Dosis Pekerja Radiasi</div>'
-            f'<div class="s">{RS} · Departemen Radiologi · Laporan BAPETEN</div></div>{badge}</div>', unsafe_allow_html=True)
+st.markdown(f'<div class="hero">{f"<img src=data:image/png;base64,{logo}>" if logo else ""}<div><div class="t">RADDOSE Monitoring</div>'
+            f'<div class="s">Monitoring Dosis Pasien dan Dosis Pekerja Radiasi · {RS} · Departemen Radiologi</div></div>{badge}</div>', unsafe_allow_html=True)
 
 def is_author(): return (not PW) or bool(st.session_state.get("dose_ok"))   # tanpa AUTHOR_PASSWORD di Secrets = terbuka
 if not ONLINE:
@@ -599,6 +599,45 @@ elif menu in (M_ISI, M_REKAP, M_KELOLA):
                             persist(sd=sd); st.session_state.pop("scan", None); st.session_state["s_ver"] = ver + 1
                             st.session_state["flash"] = f"{len(use)} dosis dari scan diisikan ke periode {pidx+1} tahun {int(tahun)}. Cek tabel lalu pastikan sudah tersimpan."; st.rerun()
                         b2.caption("Hanya baris dengan status Cocok yang otomatis dicentang. Baris 'Cek nama' perlu Anda periksa dulu. Data baru masuk setelah klik tombol Isi.")
+        # ---------- import dari Excel (data tahun sebelumnya)
+        with st.container(border=True):
+            step("📥", "Import dosis dari Excel (data tahun sebelumnya)", "Unggah rekap dosis pekerja (.xls / .xlsx / .csv). Nama, No TLD, tahun dan periode dikenali otomatis; periksa dulu sebelum diisikan.")
+            xl1, xl2 = st.columns([3, 1])
+            xf = xl1.file_uploader("File rekap dosis pekerja", type=["xls", "xlsx", "csv"], key="sx_up")
+            xl2.download_button("⬇️ Template Excel", dc.staff_import_template(labels), file_name="Template_Import_Dosis_Pekerja.xlsx", key="sx_tpl",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", help="Format kolom yang pasti terbaca: Tahun, Unit, No TLD, Nama, 5 periode, NBD.")
+            ydef = st.number_input("Tahun bila tidak terbaca dari file (kolom Tahun / nama sheet / judul)", 2000, 2100, dt.date.today().year - 1, key="sx_y")
+            if xf is not None and st.button("Baca file", key="sx_go"):
+                try:
+                    df_, notes_ = dc.read_staff_xls(xf, int(ydef))
+                    st.session_state["sx"] = dict(df=dc.match_staff(df_, roster), notes=notes_, name=xf.name)
+                except Exception as e_: st.session_state.pop("sx", None); st.error(f"File tidak dapat dibaca: {e_}")
+            X = st.session_state.get("sx")
+            if X:
+                for n_ in X["notes"]: st.warning(n_)
+                dfx = X["df"]
+                if dfx.empty: st.error("Tidak ada baris dosis yang terbaca. Pastikan ada judul kolom 'Nama' dan angka dosis pada kolom periode, atau pakai Template Excel.")
+                else:
+                    q = st.columns(4); q[0].metric("Baris terbaca", len(dfx)); q[1].metric("Cocok", int((dfx["Status"] == "Cocok").sum()))
+                    q[2].metric("Perlu dicek nama", int((dfx["Status"] == "Cek nama").sum())); q[3].metric("Petugas baru", int((dfx["Status"] == "Baru").sum()))
+                    st.caption("Tahun terbaca: " + ", ".join(str(int(y_)) for y_ in sorted(dfx["Tahun"].dropna().unique())) + ". Kolom Tahun dan periode boleh diedit. Baris 'Cek nama' tidak dicentang otomatis; 'Baru' akan ditambahkan ke daftar petugas.")
+                    prev = dfx.copy(); prev.insert(0, "Pakai", prev["Status"] != "Cek nama")
+                    show_ = ["Pakai", "Tahun", "Status", "No TLD", "Nama", "Petugas cocok"] + dc.PK + ["NBD", "SID", "Unit"]
+                    edx = st.data_editor(prev[show_], hide_index=True, use_container_width=True, key=f"sx_ed_{X['name']}",
+                                         disabled=["Status", "No TLD", "Nama", "Petugas cocok", "NBD", "Unit"],
+                                         column_config={"SID": None, "Pakai": st.column_config.CheckboxColumn("Pakai", width="small"), "Tahun": st.column_config.NumberColumn("Tahun", format="%d", width="small"),
+                                                        **{p_: st.column_config.TextColumn(labels[i] if i < len(labels) else p_, width="small") for i, p_ in enumerate(dc.PK)}})
+                    o1, o2 = st.columns(2)
+                    ow = o1.checkbox("Timpa isi periode yang sudah ada (default: hanya isi yang kosong)", key="sx_ow")
+                    unew = o2.selectbox("Unit untuk petugas baru (bila file tidak memuat unit)", units_all, key="sx_unit")
+                    use = edx[edx["Pakai"] & edx["Tahun"].notna()]
+                    if st.button(f"Isi {len(use)} baris ke database", type="primary", key="sx_fill", disabled=len(use) == 0):
+                        try:
+                            use = use.astype(object).where(use.notna(), None)
+                            ro2, sd2, nnew, nrow = dc.apply_staff_import(roster, sdose, use, unew, ow, cfg.get("nbd_rs", 10.0))
+                            persist(ro2, sd2); st.session_state.pop("sx", None); st.session_state["s_ver"] = ver + 1; st.session_state["k_ver"] = st.session_state.get("k_ver", 0) + 1
+                            st.session_state["flash"] = f"{nrow} baris dosis diisikan" + (f", {nnew} petugas baru ditambahkan" if nnew else "") + ". Lihat di Rekap Dosis Pekerja."; st.rerun()
+                        except Exception as e_: st.error(f"Gagal menyimpan: {e_}")
     # ---------------------------------------------- rekap
     elif menu == M_REKAP and not roster.empty:
         yrs = sorted(set(pd.to_numeric(sdose["Tahun"], errors="coerce").dropna().astype(int)) | {dt.date.today().year}, reverse=True)
