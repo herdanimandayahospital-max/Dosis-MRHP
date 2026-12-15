@@ -3,5 +3,7 @@ pandas
 numpy
 requests
 openpyxl
+xlrd
+lxml
 pypdfium2
 pillow
