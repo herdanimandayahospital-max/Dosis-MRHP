@@ -786,3 +786,132 @@ def apply_dr(master, plan, overwrite=False):
                 m.at[i, c] = float(v) if c != "Proyeksi" else str(v); changed = True
         n += 1 if changed else 0
     return m, n
+
+
+# ====================================================================== IMPORT DOSIS PEKERJA DARI EXCEL (data tahun-tahun sebelumnya)
+def read_sheets(file):
+    """Semua sheet sebagai {nama: DataFrame mentah}. xlsx / xls biner / xls HTML / csv."""
+    data = file.read() if hasattr(file, "read") else open(file, "rb").read()
+    if hasattr(file, "seek"): file.seek(0)
+    head = data[:8]
+    if head[:2] == b"PK":
+        return pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=object, engine="openpyxl")
+    if head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        try: return pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=object, engine="xlrd")
+        except ImportError: raise ValueError("Membaca .xls butuh paket 'xlrd'. Tambahkan 'xlrd' ke requirements.txt lalu Reboot app, atau simpan file sebagai .xlsx.")
+    b = io.BytesIO(data); b.name = getattr(file, "name", "x.csv")
+    return {"Sheet1": read_table(b)}
+
+def _nk(s): return re.sub(r"[^a-z0-9]", "", str(s).lower())
+def _tok(s): return " ".join(sorted(re.findall(r"[a-z0-9]+", str(s).lower())))
+
+def _pval(v):
+    """Isi sel periode -> teks seperti di rekap: angka rapi ('0.521'), teks apa adanya ('n/a', 'Pergantian TLD'), kosong -> None."""
+    if v is None or (isinstance(v, float) and np.isnan(v)): return None
+    t = str(v).strip()
+    if t == "" or t.lower() in ("nan", "none", "nat"): return None
+    if re.fullmatch(r"-?\d+[.,]\d+|-?\d+", t):
+        return f"{float(t.replace(',', '.')):g}"
+    return t
+
+def read_staff_xls(file, default_year=None):
+    """Baca file rekap dosis pekerja (judul memuat 'Nama'; kolom periode = kolom setelah Nama sampai NBD/Total). Semua sheet dibaca.
+    Tahun diambil dari kolom 'Tahun', atau nama sheet, atau teks di atas tabel, atau default_year."""
+    sheets = read_sheets(file); out = []; notes = []
+    for sh, raw in sheets.items():
+        raw = raw.reset_index(drop=True); hi = None
+        for i in range(min(60, len(raw))):
+            vals = [str(v).strip().lower() for v in raw.iloc[i].tolist()]
+            if any(v.startswith("nama") for v in vals): hi = i; break
+        if hi is None: notes.append(f"Sheet '{sh}': judul kolom 'Nama' tidak ditemukan, dilewati."); continue
+        hd = [str(v).strip().lower() if v is not None and not (isinstance(v, float) and np.isnan(v)) else "" for v in raw.iloc[hi].tolist()]
+        def idx(pred):
+            for j, h in enumerate(hd):
+                if pred(h): return j
+            return None
+        i_nama = idx(lambda h: h.startswith("nama")); i_tld = idx(lambda h: "tld" in h and not h.startswith("nama"))
+        i_thn = idx(lambda h: h in ("tahun", "year", "th")); i_unit = idx(lambda h: h.startswith("unit"))
+        i_nbd = idx(lambda h: "nbd" in h); i_tot = idx(lambda h: h.startswith("total"))
+        skip = {i_nama, i_tld, i_thn, i_unit, i_nbd, i_tot}
+        stop = min([j for j in (i_nbd, i_tot) if j is not None and j > i_nama], default=len(hd))
+        pcols = [j for j in range(i_nama + 1, stop) if j not in skip and not re.match(r"^(no\.?|status|keterangan|catatan)$", hd[j])][:5]
+        if not pcols: notes.append(f"Sheet '{sh}': kolom periode tidak ditemukan, dilewati."); continue
+        above = " ".join(str(v) for v in raw.iloc[:hi].values.ravel() if v is not None and not (isinstance(v, float) and np.isnan(v)))
+        ym = re.search(r"(20\d\d)", str(sh)) or re.search(r"(20\d\d)", above)
+        yr_sheet = int(ym.group(1)) if ym else default_year
+        um = re.search(r"unit\s*[:\-]?\s*([A-Za-z][\w &/\-]+)", above, re.I); unit_sheet = um.group(1).strip() if um else (str(sh) if not re.fullmatch(r"[\d\s]*|Sheet\d*", str(sh), re.I) else None)
+        for k in range(hi + 1, len(raw)):
+            r = raw.iloc[k].tolist(); nm = r[i_nama]
+            if nm is None or (isinstance(nm, float) and np.isnan(nm)) or str(nm).strip() == "" or str(nm).strip().lower().startswith(("nama", "total", "jumlah")): continue
+            yr = yr_sheet
+            if i_thn is not None:
+                try: yr = int(float(r[i_thn]))
+                except Exception: pass
+            tld = r[i_tld] if i_tld is not None else None
+            nbd = pd.to_numeric(r[i_nbd], errors="coerce") if i_nbd is not None else np.nan
+            rec = dict(Sheet=str(sh), Tahun=yr, Unit=(str(r[i_unit]).strip() if i_unit is not None and r[i_unit] is not None and not (isinstance(r[i_unit], float) and np.isnan(r[i_unit])) else unit_sheet),
+                       **{"No TLD": (None if tld is None or (isinstance(tld, float) and np.isnan(tld)) else str(tld).strip())}, Nama=str(nm).strip(), NBD=(None if pd.isna(nbd) else float(nbd)))
+            for p, j in zip(PK, pcols): rec[p] = _pval(r[j])
+            for p in PK[len(pcols):]: rec[p] = None
+            if all(rec[p] is None for p in PK): continue
+            out.append(rec)
+    df = pd.DataFrame(out, columns=["Sheet", "Tahun", "Unit", "No TLD", "Nama", "NBD"] + PK)
+    return df, notes
+
+def match_staff(df, roster):
+    """Cocokkan baris file ke daftar petugas: No TLD, lalu nama. Kolom baru: SID, Petugas cocok, Status (Cocok / Cek nama / Baru)."""
+    import difflib
+    rd = roster.copy(); rd["_t"] = rd["No TLD"].map(_nk); rd["_n"] = rd["Nama"].map(_tok); rd["SID"] = pd.to_numeric(rd["SID"], errors="coerce")
+    sid, cocok, status = [], [], []
+    for _, r in df.iterrows():
+        t, n = _nk(r["No TLD"]) if r["No TLD"] else "", _tok(r["Nama"]); hit, st_ = None, "Baru"
+        if t:
+            m = rd[rd["_t"] == t]
+            if len(m): hit = m.iloc[0]; st_ = "Cocok" if difflib.SequenceMatcher(None, n, hit["_n"]).ratio() >= 0.6 else "Cek nama"
+        if hit is None:
+            m = rd[rd["_n"] == n]
+            if len(m): hit = m.iloc[0]; st_ = "Cocok"
+        if hit is None and len(rd):
+            sc_ = rd["_n"].map(lambda x: difflib.SequenceMatcher(None, n, x).ratio()); b = sc_.idxmax()
+            if sc_[b] >= 0.85: hit = rd.loc[b]; st_ = "Cek nama"
+        sid.append(None if hit is None else int(hit["SID"])); cocok.append(None if hit is None else f'{hit["Nama"]} ({hit["No TLD"]})'); status.append(st_)
+    o = df.copy(); o["SID"] = sid; o["Petugas cocok"] = cocok; o["Status"] = status
+    return o
+
+def apply_staff_import(roster, sdose, use, unit_new="Radiologi", overwrite=False, nbd_rs=10.0):
+    """use: baris terpilih (hasil match_staff, boleh sudah diedit). Petugas 'Baru' ditambahkan ke daftar petugas.
+    Isi periode yang sudah ada tidak ditimpa kecuali overwrite=True. Mengembalikan (roster, sdose, petugas_baru, baris_diisi)."""
+    ro, sd = roster.copy(), sdose.copy(); n_new = n_rows = 0; newmap = {}
+    sd["Tahun"] = pd.to_numeric(sd["Tahun"], errors="coerce"); sd["SID"] = pd.to_numeric(sd["SID"], errors="coerce")
+    for _, r in use.iterrows():
+        sid = r["SID"]
+        key = (_nk(r["No TLD"]) if r["No TLD"] else "") or _tok(r["Nama"])
+        if (sid is None or pd.isna(sid)) and key in newmap: sid = newmap[key]      # petugas baru yang sama di tahun lain: jangan ditambahkan dua kali
+        if sid is None or pd.isna(sid):
+            sid = next_sid(ro); n_new += 1; newmap[key] = sid
+            ro = pd.concat([ro, pd.DataFrame([{"SID": sid, "No TLD": r["No TLD"], "Nama": r["Nama"], "Unit": (r.get("Unit") or unit_new), "Status": "Aktif", "Catatan": "Ditambahkan dari import Excel"}])], ignore_index=True)
+        sid = int(sid); yr = int(r["Tahun"])
+        m = (sd["Tahun"] == yr) & (sd["SID"] == sid)
+        newv = {p: (None if (r[p] is None or (isinstance(r[p], float) and np.isnan(r[p])) or str(r[p]).strip() in ('', 'nan', 'None')) else str(r[p]).strip()) for p in PK}
+        if m.any():
+            i = sd.index[m][0]
+            for p in PK:
+                cur = sd.at[i, p]; empty = cur is None or (isinstance(cur, float) and np.isnan(cur)) or str(cur).strip() in ("", "nan", "None")
+                if newv[p] is not None and (overwrite or empty): sd.at[i, p] = newv[p]
+            if r["NBD"] is not None and not pd.isna(r["NBD"]) and (overwrite or pd.isna(pd.to_numeric(sd.at[i, "NBD"], errors="coerce"))): sd.at[i, "NBD"] = float(r["NBD"])
+        else:
+            sd = pd.concat([sd, pd.DataFrame([{"Tahun": yr, "SID": sid, **newv, "NBD": (nbd_rs if r["NBD"] is None or pd.isna(r["NBD"]) else float(r["NBD"])), "Catatan": None}])], ignore_index=True)
+        n_rows += 1
+    return ro, sd, n_new, n_rows
+
+def staff_import_template(labels):
+    """Template Excel: Tahun, Unit, No TLD, Nama, 5 periode, NBD."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    wb = Workbook(); ws = wb.active; ws.title = "Dosis"
+    hdr = ["Tahun", "Unit", "No TLD", "Nama"] + [labels[i] if i < len(labels) else f"P{i+1}" for i in range(5)] + ["NBD"]
+    ws.append(hdr)
+    for c in ws[1]: c.font = Font(bold=True); c.fill = PatternFill("solid", fgColor="CCCCFF")
+    ws.append([2022, "Radiologi", "A12345", "Contoh Nama", 0.12, 0.08, "n/a", "Pergantian TLD", 0.05, 10])
+    for j, w in enumerate([8, 16, 12, 30, 12, 12, 12, 16, 12, 8], 1): ws.column_dimensions[chr(64 + j)].width = w
+    bio = io.BytesIO(); wb.save(bio); return bio.getvalue()
